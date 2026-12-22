@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     BLOCKCHAIN_CONFIRMATIONS: int = 1
     # OpenTimestamps (운영 권장: 지갑·코인 불필요, 비트코인에 무료 기록)
     OTS_CALENDARS: str = "https://a.pool.opentimestamps.org,https://b.pool.opentimestamps.org,https://a.pool.eternitywall.com"
+    # 대기 증명을 완성 증명으로 바꿀 때 조회해도 되는 calendar 도메인 (공식 OTS 클라이언트의 기본 화이트리스트와 같음)
+    OTS_UPGRADE_HOSTS: str = "*.calendar.opentimestamps.org,*.calendar.eternitywall.com,*.calendar.catallaxy.com"
     OTS_POLL_SECONDS: int = Field(default=1800, ge=60)
     OTS_HTTP_TIMEOUT: float = 10.0
     BITCOIN_EXPLORER_API: str = "https://blockstream.info/api"

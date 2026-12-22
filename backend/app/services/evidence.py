@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AuditEvent
+from app.models import AuditEvent, Contract
 from app.services.hashing import sha256_json
 
 EVENT_TYPES = {
@@ -60,9 +60,9 @@ def record(
     if event_type not in EVENT_TYPES:
         raise ValueError(f"알 수 없는 이벤트: {event_type}")
     meta = _clean_meta(metadata)
-    last = db.scalar(
-        select(AuditEvent).where(AuditEvent.contract_id == contract_id).order_by(AuditEvent.seq.desc()).limit(1).with_for_update()
-    )
+    # 같은 계약의 이벤트 기록을 직렬화한다: 마지막 이벤트 행만 잠그면 동시에 두 요청이 같은 seq 를 써서 충돌한다.
+    db.execute(select(Contract.id).where(Contract.id == contract_id).with_for_update())
+    last = db.scalar(select(AuditEvent).where(AuditEvent.contract_id == contract_id).order_by(AuditEvent.seq.desc()).limit(1))
     seq = (last.seq + 1) if last else 1
     prev = last.event_hash if last else None
     now = datetime.now(timezone.utc)

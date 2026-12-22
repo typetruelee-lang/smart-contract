@@ -15,7 +15,10 @@ fi
 case "$1" in
   api)
     alembic upgrade head
-    exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips='*'
+    # X-Forwarded-For 는 같은 사설망의 프록시(nginx·로드밸런서)가 보낸 것만 믿는다. '*' 로 두면
+    # 클라이언트가 헤더를 위조해 IP 별 요청 제한을 우회할 수 있다. 다른 프록시 대역은 FORWARDED_ALLOW_IPS 로 지정.
+    exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers \
+      --forwarded-allow-ips="${FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
     ;;
   worker)
     exec python3 -m app.workers.run

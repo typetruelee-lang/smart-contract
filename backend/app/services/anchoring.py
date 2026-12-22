@@ -143,6 +143,9 @@ def _create_job(db: Session, c: Contract, p: Payment) -> AnchorJob:
     return job
 
 
+CONFIRM_TIMEOUT = timedelta(days=7)  # 제출 후 이 기간 안에 블록 확인이 안 되면 실패 처리(운영자 수동 재시도 가능)
+
+
 def process_job(db: Session, job_id: str) -> AnchorJob:
     s = get_settings()
     job = db.get(AnchorJob, job_id, with_for_update=True)
@@ -156,7 +159,12 @@ def process_job(db: Session, job_id: str) -> AnchorJob:
     c = db.get(Contract, job.contract_id)
     if c is None:
         raise RuntimeError("내부 상태 오류: c 없음")
-    job.attempts += 1
+    # 이미 제출한 기록을 '확인'만 하는 단계(OTS 는 몇 시간)는 제출 재시도 횟수에 넣지 않는다.
+    # 넣으면 몇 번 확인한 뒤 블록 탐색기 오류 한 번에 결제한 기록이 영구 실패(FAILED)가 된다.
+    polling = job.status == "SUBMITTED" and bool(job.tx_id)
+    if not polling:
+        job.attempts += 1
+    bc = None
     try:
         bc = get_blockchain(db)
         job.provider, job.network = bc.name, bc.network
@@ -186,7 +194,14 @@ def process_job(db: Session, job_id: str) -> AnchorJob:
             job.next_attempt_at = _now() + timedelta(seconds=wait)
     except ProviderError as e:
         job.last_error = str(e)[:300]
-        if job.attempts >= s.ANCHOR_MAX_ATTEMPTS:
+        if polling:
+            if _now() - (job.submitted_at or job.created_at) > CONFIRM_TIMEOUT:
+                states.transition("anchor", job, "FAILED")
+                evidence.record(db, c.id, "BLOCKCHAIN_FAILED", None, c.final_version_no, c.document_hash,
+                                {"attempt": job.attempts, "error": ("확인 시간 초과: " + str(e))[:100]})
+            else:  # 제출은 끝났고 확인 조회만 실패 → 상태는 그대로 두고 나중에 다시 확인
+                job.next_attempt_at = _now() + timedelta(seconds=max(getattr(bc, "poll_seconds", 0) or 0, s.ANCHOR_RETRY_BASE_SECONDS, 60))
+        elif job.attempts >= s.ANCHOR_MAX_ATTEMPTS:
             states.transition("anchor", job, "FAILED")
             evidence.record(db, c.id, "BLOCKCHAIN_FAILED", None, c.final_version_no, c.document_hash,
                             {"attempt": job.attempts, "error": str(e)[:100]})

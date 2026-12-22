@@ -4,7 +4,7 @@
 <tr><th>계약명</th><td>{{ title }}</td></tr>
 <tr><th>최종 문서 버전</th><td>v{{ version_no }}</td></tr>
 <tr><th>서명 대상 내용의 지문<br><span class="small">(SHA-256, 서명 이미지 제외)</span></th><td class="mono">{{ content_hash }}</td></tr>
-<tr><th>계약 완료 시각</th><td>{{ completed_at | kst }}</td></tr>
+{% if preview %}<tr><th>미리보기 생성 시각</th><td>{{ completed_at | kst }} (계약 미완료)</td></tr>{% else %}<tr><th>계약 완료 시각</th><td>{{ completed_at | kst }}</td></tr>{% endif %}
 </table>
 {% for p in parties %}
 <h2>{{ p.role_label }}</h2>

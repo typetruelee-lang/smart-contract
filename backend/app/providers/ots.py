@@ -62,6 +62,7 @@ class OpenTimestampsProvider(BlockchainProvider):
         for u in self.calendars:
             if urlparse(u).scheme != "https" and s.APP_ENV == "production":
                 raise ProviderNotConfigured("운영에서는 https calendar 만 쓸 수 있어요.")
+        self.upgrade_hosts = [h.strip().lower() for h in s.OTS_UPGRADE_HOSTS.split(",") if h.strip()]
         self.explorer_api = s.BITCOIN_EXPLORER_API.rstrip("/")
         self.poll_seconds = s.OTS_POLL_SECONDS
         self.http = client or httpx.Client(timeout=s.OTS_HTTP_TIMEOUT, headers=ACCEPT, follow_redirects=False)
@@ -132,16 +133,27 @@ class OpenTimestampsProvider(BlockchainProvider):
             raise ProviderError("모든 OpenTimestamps calendar 제출 실패: " + ", ".join(errors))
         return dtf
 
+    def _upgrade_allowed(self, uri: str) -> bool:
+        """대기 증명의 주소가 믿을 수 있는 calendar 인지.
+        실제 calendar 는 제출 주소(a.pool…)가 아닌 자기 주소(alice.btc.calendar…)를 증명에 적으므로,
+        공식 클라이언트처럼 calendar 도메인 화이트리스트(OTS_UPGRADE_HOSTS)로 판단한다."""
+        if uri in self.calendars:
+            return True
+        u = urlparse(uri)
+        host = (u.hostname or "").lower()
+        if u.scheme != "https" or u.port or u.username or u.password or u.query or u.path not in ("", "/"):
+            return False
+        return any(host.endswith("." + pat[2:]) if pat.startswith("*.") else host == pat for pat in self.upgrade_hosts)
+
     def _upgrade(self, dtf: DetachedTimestampFile) -> bool:
         """대기 중인 증명을 calendar 에 물어 비트코인 증명으로 업그레이드. 바뀌었으면 True."""
         changed = False
-        allowed = set(self.calendars)
         for sub in list(_walk(dtf.timestamp)):
             for att in list(sub.attestations):
                 if not isinstance(att, PendingAttestation):
                     continue
                 uri = att.uri.rstrip("/")
-                if uri not in allowed:  # 증명에 적힌 임의 주소로는 요청하지 않는다 (SSRF 방지)
+                if not self._upgrade_allowed(uri):  # 증명에 적힌 임의 주소로는 요청하지 않는다 (SSRF 방지)
                     continue
                 try:
                     r = self.http.get(f"{uri}/timestamp/{sub.msg.hex()}")

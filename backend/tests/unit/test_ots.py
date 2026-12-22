@@ -13,6 +13,8 @@ from app.providers.base import ProviderError
 from app.providers.ots import OpenTimestampsProvider
 
 CAL = "https://a.pool.opentimestamps.org"
+# 실제 calendar 는 제출 주소(a.pool…)가 아니라 자기 주소를 대기 증명에 적는다 (2026-12 실서버 확인)
+CAL_ATTEST = "https://alice.btc.calendar.opentimestamps.org"
 API = "https://blockstream.info/api"
 HEIGHT = 870123
 
@@ -40,10 +42,10 @@ class FakeNet:
             self.received.append(msg)
             ts = Timestamp(msg)
             commit = ts.ops.add(OpPrepend(b"\x01" * 8)).ops.add(OpSHA256())
-            commit.attestations.add(PendingAttestation(CAL))
+            commit.attestations.add(PendingAttestation(CAL_ATTEST))
             self.commitments[commit.msg.hex()] = commit.msg
             return httpx.Response(200, content=_ser(ts))
-        if url.startswith(f"{CAL}/timestamp/"):
+        if url.startswith(f"{CAL_ATTEST}/timestamp/"):
             c = self.commitments.get(url.rsplit("/", 1)[1])
             if c is None or not self.mined:
                 return httpx.Response(404)
@@ -136,3 +138,18 @@ def test_ots_upgrade_ignores_unknown_calendar_uri(db, net):
 def test_ots_network_status(db, net):
     st = _prov(db, net).get_network_status()
     assert st["ok"] and st["bitcoin_tip"] == str(HEIGHT + 10)
+
+
+@pytest.mark.parametrize("uri,ok", [
+    ("https://alice.btc.calendar.opentimestamps.org", True),
+    ("https://finney.calendar.eternitywall.com", True),
+    ("https://a.pool.opentimestamps.org", True),                       # 제출한 calendar
+    ("http://alice.btc.calendar.opentimestamps.org", False),            # https 아님
+    ("https://alice.btc.calendar.opentimestamps.org:8443", False),      # 다른 포트
+    ("https://calendar.opentimestamps.org.evil.com", False),
+    ("https://evil.com/x.calendar.opentimestamps.org", False),
+    ("https://user@alice.btc.calendar.opentimestamps.org", False),
+    ("https://169.254.169.254", False),
+])
+def test_ots_upgrade_allowed_hosts(db, net, uri, ok):
+    assert _prov(db, net)._upgrade_allowed(uri) is ok

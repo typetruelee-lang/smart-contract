@@ -67,7 +67,9 @@
   ```
 - **왜:** OpenTimestamps는 문서 지문을 비트코인에 무료로 기록합니다. 회사가 가상자산을 보유하지 않아 앱인토스 정책 위험이 가장 낮습니다. 자세한 비교는 `TOSS_LAUNCH_AUDIT.md` 2장에 있습니다.
 - **서버 네트워크:** 운영 서버에서 다음 주소로 나가는 HTTPS를 허용합니다.
-  - `a.pool.opentimestamps.org`, `b.pool.opentimestamps.org`, `a.pool.eternitywall.com`, `blockstream.info`
+  - 제출: `a.pool.opentimestamps.org`, `b.pool.opentimestamps.org`, `a.pool.eternitywall.com`
+  - 증명 완성(실서버는 이 주소로 증명을 돌려줌): `alice.btc.calendar.opentimestamps.org`, `bob.btc.calendar.opentimestamps.org`, `finney.calendar.eternitywall.com`
+  - 블록 확인: `blockstream.info`
 - **완료 확인:** 테스트 계약 1건을 [무료로 기록하기] → 1~6시간 뒤 "기록 완료 · 비트코인 블록 #…"이 표시되고, `.ots` 파일과 PDF를 opentimestamps.org에 올리면 확인됩니다.
 - (선택) EVM 체인을 쓰려면 운영 지갑, 가스비 코인, 컨트랙트 배포가 필요합니다. 권장하지 않습니다.
 

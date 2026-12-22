@@ -72,7 +72,8 @@ OTS_POLL_SECONDS=1800
 ```
 
 - **운영 서버 네트워크:** 다음 호스트로 나가는 HTTPS를 허용해야 합니다.
-  - `a.pool.opentimestamps.org`, `b.pool.opentimestamps.org`, `a.pool.eternitywall.com` (calendar 서버)
+  - `a.pool.opentimestamps.org`, `b.pool.opentimestamps.org`, `a.pool.eternitywall.com` (calendar 서버, 제출)
+  - `alice.btc.calendar.opentimestamps.org`, `bob.btc.calendar.opentimestamps.org`, `finney.calendar.eternitywall.com` (증명 완성 — 실서버는 이 주소를 증명에 적음)
   - `blockstream.info` (블록 탐색기)
   - 블록 탐색기는 `BITCOIN_EXPLORER_API=https://mempool.space/api`로 바꿀 수 있습니다(같은 형식).
 - **워커:** 기록 확인 워커(docker compose의 `worker`)가 항상 떠 있어야 합니다.

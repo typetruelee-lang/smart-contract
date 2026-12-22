@@ -1,6 +1,7 @@
 """HTTP API."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -232,7 +233,7 @@ class ClausesIn(BaseModel):
 
 @router.put("/contracts/{cid}/clauses")
 def set_clauses(cid: str, body: ClausesIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     v = svc.set_clauses(db, c, p, body.library, [t[:1000] for t in body.custom])
     return {"version_no": v.version_no, "content_hash": v.content_hash}
 
@@ -276,7 +277,7 @@ class UpdateIn(BaseModel):
 
 @router.put("/contracts/{cid}/content")
 def update_content(cid: str, body: UpdateIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     v = svc.update_content(db, c, p, title=body.title, body_text=body.body_text, fields=body.fields, reason=body.reason)
     return {"version_no": v.version_no, "content_hash": v.content_hash}
 
@@ -287,27 +288,27 @@ class ValuesIn(BaseModel):
 
 @router.put("/contracts/{cid}/values")
 def fill_values(cid: str, body: ValuesIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     v = svc.fill_values(db, c, p, body.values)
     return {"version_no": v.version_no, "content_hash": v.content_hash}
 
 
 @router.post("/contracts/{cid}/ready")
 def ready(cid: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     svc.mark_ready(db, c, p)
     return {"status": c.status}
 
 
 @router.post("/contracts/{cid}/invite")
 def invite(cid: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     return svc.invite(db, c, p)
 
 
 @router.post("/contracts/{cid}/cancel")
 def cancel(cid: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     svc.cancel(db, c, p)
     return {"status": c.status}
 
@@ -336,7 +337,7 @@ def identity_start(cid: str, db: Session = Depends(get_db), user: User = Depends
 
 @router.post("/contracts/{cid}/identity/complete")
 def identity_complete(cid: str, body: IdentityIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     svc.identity_complete(db, c, p, body.session_id, {"fail": body.fail})
     return {"identity_status": p.identity_status}
 
@@ -351,14 +352,14 @@ class ReviewIn(BaseModel):
 
 @router.post("/contracts/{cid}/review")
 def review(cid: str, body: ReviewIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     svc.review(db, c, p, body.version_no, body.model_dump())
     return {"reviewed_version_no": p.reviewed_version_no}
 
 
 @router.post("/contracts/{cid}/sign/start")
 def sign_start(cid: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     return svc.sign_start(db, c, p)
 
 
@@ -370,7 +371,7 @@ class SignIn(BaseModel):
 
 @router.post("/contracts/{cid}/sign/complete")
 def sign_complete(cid: str, body: SignIn, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     return svc.sign_complete(db, c, p, body.request_id, body.version_no, body.signature_image)
 
 
@@ -418,7 +419,7 @@ def signature(cid: str, sig: str, db: Session = Depends(get_db), user: User = De
 
 @router.post("/contracts/{cid}/retention/extend")
 def extend(cid: str, db: Session = Depends(get_db), user: User = Depends(current_user)):
-    c, p = svc.get_contract_for(db, cid, user)
+    c, p = svc.get_contract_for(db, cid, user, lock=True)
     svc.extend_retention(db, c, p)
     return {"purge_at": c.purge_at.isoformat() if c.purge_at else None}
 
@@ -457,7 +458,9 @@ def anchor_retry(cid: str, db: Session = Depends(get_db), user: User = Depends(c
     job = svc.latest_anchor(db, c)
     if job is None:
         raise HTTPException(404, detail={"code": "NOT_FOUND", "message": "기록 요청이 없어요."})
-    if job.status in ("RETRY", "PENDING", "SUBMITTED"):
+    # 사용자가 외부 서비스(기록 서버·블록 탐색기) 호출을 마음대로 반복시키지 못하게, 예정 시각이 된 경우에만 처리
+    due = job.next_attempt_at is None or job.next_attempt_at <= datetime.now(timezone.utc)
+    if job.status in ("RETRY", "PENDING", "SUBMITTED") and due:
         job = anchoring.process_job(db, job.id)
     return {"anchor": svc.anchor_view(job)}
 

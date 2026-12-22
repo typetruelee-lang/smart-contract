@@ -147,8 +147,10 @@ def fields_of(payload: dict) -> list[FieldSpec]:
 
 # ---------------- 접근 제어 ----------------
 
-def get_contract_for(db: Session, contract_id: str, user: User) -> tuple[Contract, ContractParty]:
-    c = db.get(Contract, contract_id)
+def get_contract_for(db: Session, contract_id: str, user: User, lock: bool = False) -> tuple[Contract, ContractParty]:
+    """lock=True: 계약 행을 잠가(SELECT … FOR UPDATE) 같은 계약에 대한 변경 요청을 한 번에 하나씩 처리한다.
+    (두 당사자가 동시에 서명하면 서로의 서명을 못 보고 완료 처리가 누락되거나 서명 값이 덮어써지는 문제 방지)"""
+    c = db.get(Contract, contract_id, with_for_update=lock)
     if c is None:
         raise ContractError(404, "NOT_FOUND", "계약을 찾을 수 없어요.")
     for p in c.parties:
@@ -259,6 +261,13 @@ def _modify(db: Session, c: Contract, actor: ContractParty, new_payload: dict, r
     if new_hash == cur.content_hash:
         return cur
     changed = _diff(old, new_payload)
+    # 서명은 서명한 그 버전(내용)에만 속한다. 바뀐 내용에 이전 서명 이미지가 따라가면
+    # '상대방 서명이 찍힌, 상대방이 동의하지 않은 계약서'를 만들 수 있으므로 항상 비운다.
+    new_payload = copy.deepcopy(new_payload)
+    new_payload.pop("sig_meta", None)
+    for f in new_payload.get("fields", []):
+        if f.get("type") == "SIGNATURE":
+            f["value"] = None
     if cur.sealed:
         nv = DocumentVersion(
             contract_id=c.id, version_no=cur.version_no + 1, created_by=actor.user_id, reason=reason[:200],
@@ -307,13 +316,9 @@ def update_content(db: Session, c: Contract, party: ContractParty, *, title: str
     # 기존 값 유지: 필드 정의만 바뀌고 값이 None 으로 오면 이전 값을 유지하지 않음 (클라이언트가 전체 상태를 보냄)
     extra = {k: old[k] for k in KEEP_KEYS if k in old}
     extra.update(extra_updates or {})
-    # 서명 값은 서명 단계에서만 바뀐다
-    old_sig = {f["field_id"]: f.get("value") for f in old.get("fields", []) if f.get("type") == "SIGNATURE"}
+    # 서명 값은 서명 단계에서만 채워진다 (_clean_payload 가 비우고, 내용이 같으면 _modify 가 기존 버전을 그대로 둔다)
     new_payload = _clean_payload(title if title is not None else old["title"], body_text if body_text is not None else old.get("body_text"),
                                  fields, old.get("source", c.source), extra)
-    for f in new_payload["fields"]:
-        if f["type"] == "SIGNATURE":
-            f["value"] = old_sig.get(f["field_id"])
     v = _modify(db, c, party, new_payload, reason)
     c.title = new_payload["title"][:100]
     db.commit()
@@ -434,9 +439,10 @@ def invite_preview(db: Session, token: str) -> dict:
 
 def accept_invite(db: Session, token: str, user: User) -> Contract:
     p = _party_by_token(db, token)
-    c = db.get(Contract, p.contract_id)
+    c = db.get(Contract, p.contract_id, with_for_update=True)
     if c is None:
         raise RuntimeError("내부 상태 오류: c 없음")
+    db.refresh(p)
     _require_editable(c)
     if any(x.user_id == user.id and x.role == "A" for x in c.parties):
         raise ContractError(409, "SELF_INVITE", "내가 만든 계약에는 상대방으로 참여할 수 없어요. 상대방에게 링크를 보내 주세요.")
@@ -679,16 +685,29 @@ def _sig_images(db: Session, c: Contract) -> dict[str, str]:
     return out
 
 
-def _party_signs(c: Contract, payload: dict, images: dict[str, str]) -> list[pdf_engine.PartySign]:
+def _signed_this(p: ContractParty, v: DocumentVersion) -> bool:
+    return p.signature_status == "SIGNED" and p.signed_version_no == v.version_no and p.signed_content_hash == v.content_hash
+
+
+def _party_signs(c: Contract, payload: dict, images: dict[str, str], v: DocumentVersion) -> list[pdf_engine.PartySign]:
+    """이 버전(v)에 실제로 서명한 당사자만 '서명 완료'로 표시한다 (무효화된 이전 서명은 표시하지 않음)."""
     out = []
     for p in c.parties:
-        sig_val = (payload.get("sig_meta") or {}).get(p.role)
+        ok = _signed_this(p, v)
+        sig_val = (payload.get("sig_meta") or {}).get(p.role) if ok else None
         out.append(pdf_engine.PartySign(
             role=p.role, role_label=ROLE_LABEL[p.role], name_masked=p.display_name_masked or "-", identity_status=p.identity_status,
-            identity_verified_at=p.identity_verified_at, signed_at=p.signed_at, signature_ref=p.signature_ref,
+            identity_verified_at=p.identity_verified_at, signed_at=p.signed_at if ok else None, signature_ref=p.signature_ref if ok else None,
             signature_image=images.get(sig_val) if sig_val else None, provider=p.signature_provider,
         ))
     return out
+
+
+def _valid_sig_images(c: Contract, payload: dict, images: dict[str, str], v: DocumentVersion) -> dict[str, str]:
+    """본문에 그릴 서명 이미지: 이 버전에 서명한 당사자의 것만."""
+    meta = payload.get("sig_meta") or {}
+    keep = {meta.get(p.role) for p in c.parties if _signed_this(p, v)}
+    return {k: img for k, img in images.items() if k in keep}
 
 
 def _finalize(db: Session, c: Contract, v: DocumentVersion, payload: dict) -> None:
@@ -709,7 +728,7 @@ def _finalize(db: Session, c: Contract, v: DocumentVersion, payload: dict) -> No
         source_pdf = read_blob(db.get(DocumentBlob, payload["source_blob_id"]))  # type: ignore[arg-type]
     pdf = pdf_engine.render_contract_pdf(
         contract_no=c.contract_no, title=payload["title"], source=c.source, body_text=payload.get("body_text"),
-        fields=fields_of(payload), parties=_party_signs(c, payload, images), version_no=v.version_no,
+        fields=fields_of(payload), parties=_party_signs(c, payload, images, v), version_no=v.version_no,
         content_hash=v.content_hash, completed_at=c.completed_at, source_pdf=source_pdf, sig_images=images,
         test_mode=is_test_mode(c), issuer=issuer_info(),
     )
@@ -734,18 +753,18 @@ def contract_pdf(db: Session, c: Contract) -> tuple[bytes, str]:
 
 
 def preview_pdf(db: Session, c: Contract) -> bytes:
-    """완료 전 미리보기 PDF (서명 전, 워터마크 없이 현재 내용)."""
+    """완료 전 미리보기 PDF — 모든 쪽에 '미리보기 · 효력 없음' 워터마크, 이 버전에 유효한 서명만 표시."""
     v = current_version(db, c)
     payload = load_payload(v)
-    images = _sig_images(db, c)
+    images = _valid_sig_images(c, payload, _sig_images(db, c), v)
     source_pdf = None
     if c.source == "PDF" and payload.get("source_blob_id"):
         source_pdf = read_blob(db.get(DocumentBlob, payload["source_blob_id"]))  # type: ignore[arg-type]
     return pdf_engine.render_contract_pdf(
         contract_no=c.contract_no + " (미리보기)", title=payload["title"], source=c.source, body_text=payload.get("body_text"),
-        fields=fields_of(payload), parties=_party_signs(c, payload, images), version_no=v.version_no,
+        fields=fields_of(payload), parties=_party_signs(c, payload, images, v), version_no=v.version_no,
         content_hash=v.content_hash, completed_at=_now(), source_pdf=source_pdf, sig_images=images,
-        test_mode=is_test_mode(c), issuer=issuer_info(),
+        test_mode=is_test_mode(c), issuer=issuer_info(), preview=True,
     )
 
 

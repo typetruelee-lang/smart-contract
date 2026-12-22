@@ -193,7 +193,22 @@ def validate_pdf_upload(data: bytes, filename: str, content_type: str | None) ->
         raise UploadError("페이지가 없는 PDF 예요.")
     if n > s.MAX_PDF_PAGES:
         raise UploadError(f"{s.MAX_PDF_PAGES}쪽 이하의 PDF 만 올릴 수 있어요.")
+    # 아주 큰 쪽(수백 바이트짜리 파일로 수 GB 메모리를 쓰게 하는 공격) 차단: 한 변 MAX_PAGE_SIDE_PT(기본 A2) 이하만
+    try:
+        for page in reader.pages:
+            unit = float(page.get("/UserUnit", 1) or 1)
+            w, h = float(page.mediabox.width) * unit, float(page.mediabox.height) * unit
+            if not (0 < w <= MAX_PAGE_SIDE_PT and 0 < h <= MAX_PAGE_SIDE_PT):
+                raise UploadError("쪽 크기가 너무 큰 PDF 예요. A2 이하 크기의 계약서를 올려 주세요.")
+    except UploadError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise UploadError("손상되었거나 읽을 수 없는 PDF 예요.") from e
     return reader
+
+
+MAX_PAGE_SIDE_PT = 1684.0      # A2 긴 변(594mm). A4=842, A3=1191
+OCR_MAX_PIXELS = 12_000_000    # 약 36MB(RGB). A4 2.5배 ≈ 3.9M
 
 
 _UNDERSCORE = re.compile(r"_{3,}")
@@ -226,7 +241,11 @@ def _ocr_page(data: bytes, index: int, ocr_provider) -> str:
 
     doc = pdfium.PdfDocument(data)
     try:
-        img = doc[index].render(scale=2.5).to_pil()
+        page = doc[index]
+        w, h = page.get_size()
+        # 렌더링 픽셀 수 상한 (메모리 보호): 기본 2.5배, 큰 쪽은 OCR_MAX_PIXELS 에 맞춰 줄인다
+        scale = min(2.5, (OCR_MAX_PIXELS / max(w * h, 1.0)) ** 0.5)
+        img = page.render(scale=scale).to_pil()
     finally:
         doc.close()
     return ocr_provider.image_to_text(img)
@@ -302,41 +321,49 @@ def _render_body(body_text: str, fields: list[FieldSpec], sig_images: dict[str, 
     return parts
 
 
+TEST_WATERMARK = "시험용 · 법적 효력 없음"
+PREVIEW_WATERMARK = "미리보기 · 서명 완료 전 · 효력 없음"
+
+
 def render_contract_pdf(
     *, contract_no: str, title: str, source: str, body_text: str | None, fields: list[FieldSpec],
     parties: list[PartySign], version_no: int, content_hash: str, completed_at: datetime,
     source_pdf: bytes | None, sig_images: dict[str, str], test_mode: bool = False, issuer: dict | None = None,
+    preview: bool = False,
 ) -> bytes:
     """완성 계약서 PDF. 계약서 자신의 Hash 는 넣을 수 없으므로 '내용 지문(content_hash)'과 서명정보만 포함.
 
     test_mode=True (모의 본인확인/서명) 이면 모든 쪽에 '시험용 · 법적 효력 없음' 워터마크를 넣는다.
+    preview=True (완료 전 미리보기) 이면 완성본으로 오해하지 않도록 모든 쪽에 '미리보기' 워터마크를 넣는다.
     """
+    watermark = PREVIEW_WATERMARK if preview else (TEST_WATERMARK if test_mode else None)
     sign_html = _jinja.get_template("signature_page.html").render(
         contract_no=contract_no, title=title, parties=parties, version_no=version_no,
-        content_hash=content_hash, completed_at=completed_at, test_mode=test_mode, issuer=issuer or {},
+        content_hash=content_hash, completed_at=completed_at, test_mode=test_mode, issuer=issuer or {}, preview=preview,
     )
-    footer = f"계약번호 {contract_no} · 전자서명 문서" + (" · 시험용(법적 효력 없음)" if test_mode else "")
+    footer = (f"계약번호 {contract_no} · 미리보기(서명 완료 전, 효력 없음)" if preview
+              else f"계약번호 {contract_no} · 전자서명 문서" + (" · 시험용(법적 효력 없음)" if test_mode else ""))
     if source == "PDF" and source_pdf:
-        return _flatten_pdf(source_pdf, fields, sig_images, sign_html, test_mode=test_mode, footer=footer)
+        return _flatten_pdf(source_pdf, fields, sig_images, sign_html, watermark=watermark, footer=footer)
     body = body_text or ""
     first, _, rest = body.lstrip("\n").partition("\n")
     if first.strip() == title.strip():
         body = rest.lstrip("\n")  # 본문 첫 줄이 제목과 같으면 중복 표시하지 않음
     html = _jinja.get_template("contract.html").render(
         contract_no=contract_no, title=title, parts=_render_body(body, fields, sig_images),
-        sign_html=sign_html, test_mode=test_mode,
+        sign_html=sign_html, watermark=watermark,
     )
     return html_to_pdf(html, footer=footer)
 
 
 def _flatten_pdf(source_pdf: bytes, fields: list[FieldSpec], sig_images: dict[str, str], sign_html: str,
-                 test_mode: bool = False, footer: str | None = None) -> bytes:
+                 watermark: str | None = None, footer: str | None = None) -> bytes:
     reader = PdfReader(io.BytesIO(source_pdf), strict=False)
     writer = PdfWriter()
     for idx, page in enumerate(reader.pages, start=1):
         w, h = float(page.mediabox.width), float(page.mediabox.height)
         page_fields = [f for f in fields if f.page == idx and f.position is not None]
-        if page_fields or test_mode:
+        if page_fields or watermark:
             items = []
             for f in page_fields:
                 p = f.position
@@ -349,11 +376,11 @@ def _flatten_pdf(source_pdf: bytes, fields: list[FieldSpec], sig_images: dict[st
                     item["text"] = display_value(f)
                     item["size"] = max(min(p.h * h * 0.62, 14), 7)
                 items.append(item)
-            overlay_html = _jinja.get_template("overlay.html").render(w=w, h=h, items=items, test_mode=test_mode)
+            overlay_html = _jinja.get_template("overlay.html").render(w=w, h=h, items=items, watermark=watermark)
             overlay = PdfReader(io.BytesIO(html_to_pdf(overlay_html, width=f"{w / 72:.5f}in", height=f"{h / 72:.5f}in")))
             page.merge_page(overlay.pages[0])
         writer.add_page(page)
-    sign_pdf = PdfReader(io.BytesIO(html_to_pdf(_jinja.get_template("standalone.html").render(body=sign_html, test_mode=test_mode), footer=footer)))
+    sign_pdf = PdfReader(io.BytesIO(html_to_pdf(_jinja.get_template("standalone.html").render(body=sign_html, watermark=watermark), footer=footer)))
     for p in sign_pdf.pages:
         writer.add_page(p)
     writer.add_metadata({"/Producer": "KyeyakHaja PDF Engine", "/Title": "전자계약서"})
